@@ -127,6 +127,29 @@ class TileLexiconRolloutService:
         action = "FULL_PROMOTE" if (updated.status == "ACTIVE_BASELINE" and updated.canary_pct == 100) else "CANARY_UPDATE"
         return self._propagate_state_change(action=action, edition=updated, reason=reason)
 
+    def publish_official_edition(
+        self,
+        edition_payload: dict[str, Any],
+        expected_pointer_version: int | None = None,
+        reason: str = "official_lexicon_reissue",
+    ) -> RolloutPropagationReceipt:
+        """Publish a new official dictionary edition (换版) and switch the baseline pointer.
+
+        The previous edition row stays intact; downstream caches are invalidated and a
+        ``ROLLOUT_CHANGE`` audit event is appended.  Trial receipts keep their frozen basis
+        snapshots and can be recomputed independently of the live pointer.
+        """
+        published = self._canary_store.publish_edition(
+            edition_payload,
+            expected_pointer_version=expected_pointer_version,
+            promote_baseline=True,
+        )
+        return self._propagate_state_change(
+            action="OFFICIAL_EDITION_PUBLISHED",
+            edition=published,
+            reason=reason,
+        )
+
     def rollback(
         self,
         target_baseline_id: str,

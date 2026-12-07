@@ -15,7 +15,12 @@ from ceramic_tile_query.porosity_fit_ranker import PorosityQueryTarget
 from ceramic_tile_query.slip_rating_norm import SlipNormalizationInput
 from ceramic_tile_query.tile_alias_lattice import AliasCycleError, StaleLatticeCacheError
 from ceramic_tile_query.tile_lexicon_rollout import StaleEditionError
+from ceramic_tile_query.trial_receipt import TrialReceiptRecalcRequired
 from ceramic_tile_query.wetzone_ban_guard import PolicyWindowOverlapError, WetZoneCandidateSpec
+
+TRIAL_RECEIPTS_PATH = "/api/v1/ceramic/trial/receipts"
+TRIAL_REUSE_SCAN_PATH = "/api/v1/ceramic/trial/reuse-scan"
+LEXICON_PUBLISH_PATH = "/api/v1/ceramic/lexicon/publish"
 
 ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL readiness probe"},
@@ -28,6 +33,13 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/v1/ceramic/rollout/status", "summary": "Inspect baseline and canary lexicon editions"},
     {"method": "POST", "path": "/api/v1/ceramic/rollout/transition", "summary": "Update canary pct or rollback with optimistic lock"},
     {"method": "POST", "path": "/api/v1/ceramic/pipeline/resolve", "summary": "Run full 7-module foreman query resolution"},
+    {"method": "POST", "path": TRIAL_RECEIPTS_PATH, "summary": "Issue a rule trial receipt comparing official dictionary and temporary rules (idempotent by foreman+trial_id)"},
+    {"method": "GET", "path": TRIAL_RECEIPTS_PATH, "summary": "List rule trial receipts, optionally filtered by foreman or reuse status"},
+    {"method": "GET", "path": f"{TRIAL_RECEIPTS_PATH}/{{receipt_id}}", "summary": "Fetch one rule trial receipt and its two arms"},
+    {"method": "POST", "path": f"{TRIAL_RECEIPTS_PATH}/{{receipt_id}}/recompute", "summary": "Recompute receipt on ORIGINAL_BASIS or CURRENT_OFFICIAL"},
+    {"method": "POST", "path": f"{TRIAL_RECEIPTS_PATH}/{{receipt_id}}/review", "summary": "Record foreman review decision on a reusable receipt"},
+    {"method": "POST", "path": TRIAL_REUSE_SCAN_PATH, "summary": "System judgment of which receipts remain reusable after lexicon 换版"},
+    {"method": "POST", "path": LEXICON_PUBLISH_PATH, "summary": "Publish a new official dictionary edition (换版) and scan receipt reuse"},
     {"method": "GET", "path": "/api/v1/ceramic/audit/verify", "summary": "Verify SHA-256 audit ledger and count conservation"},
     {"method": "GET", "path": "/api/v1/ceramic/audit/entries", "summary": "List hash-chained audit ledger entries"},
 ]
@@ -87,8 +99,30 @@ class CeramicHttpHandler(BaseHTTPRequestHandler):
                 ev_type = qs.get("event_type", [None])[0]
                 entries = [e.to_dict() for e in self.pipeline.audit_service.list_entries(limit=limit, event_type=ev_type)]
                 self._send_json(HTTPStatus.OK, {"entries": entries, "count": len(entries)})
+            elif path == TRIAL_RECEIPTS_PATH:
+                foreman_id = qs.get("foreman_id", [None])[0]
+                reuse_status = qs.get("reuse_status", [None])[0]
+                limit = int(qs.get("limit", ["200"])[0])
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.pipeline.list_trial_receipts(
+                        foreman_id=foreman_id, limit=limit, reuse_status=reuse_status
+                    ),
+                )
+            elif path.startswith(f"{TRIAL_RECEIPTS_PATH}/"):
+                receipt_id = path[len(TRIAL_RECEIPTS_PATH) + 1 :].strip("/")
+                if "/" in receipt_id:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path}
+                    )
+                else:
+                    self._send_json(
+                        HTTPStatus.OK, self.pipeline.get_trial_receipt(receipt_id)
+                    )
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
+        except KeyError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "RESOURCE_NOT_FOUND", "detail": str(exc)})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "INTERNAL_ERROR", "detail": str(exc)})
 
@@ -197,8 +231,65 @@ class CeramicHttpHandler(BaseHTTPRequestHandler):
                     record_audit=bool(body.get("record_audit", True)),
                 )
                 self._send_json(HTTPStatus.OK, res)
+            elif path == TRIAL_RECEIPTS_PATH:
+                receipt = self.pipeline.create_trial_receipt(
+                    raw_query=str(body.get("raw_query", "")),
+                    foreman_id=str(body.get("foreman_id", "FM-API")),
+                    trial_id=body.get("trial_id") or body.get("idempotency_key") or body.get("request_id"),
+                    zone_hint=body.get("zone_hint"),
+                    eval_date=str(body.get("eval_date", "2026-12-05")),
+                    temporary_rules=_extract_temporary_rules(body),
+                    official_edition_id=body.get("official_edition_id"),
+                    composition=str(body.get("composition", "OVERLAY")),
+                    record_audit=bool(body.get("record_audit", True)),
+                )
+                self._send_json(HTTPStatus.OK, receipt)
+            elif path == TRIAL_REUSE_SCAN_PATH:
+                receipt_ids = body.get("receipt_ids")
+                scan = self.pipeline.scan_trial_reuse(
+                    foreman_id=body.get("foreman_id"),
+                    receipt_ids=[str(rid) for rid in receipt_ids] if isinstance(receipt_ids, list) else None,
+                    limit=int(body.get("limit", 500)),
+                )
+                self._send_json(HTTPStatus.OK, scan)
+            elif path == LEXICON_PUBLISH_PATH:
+                edition_payload = body.get("edition") if isinstance(body.get("edition"), dict) else body
+                publish_result = self.pipeline.publish_official_edition(
+                    edition_payload,
+                    expected_pointer_version=body.get("expected_pointer_version"),
+                    reason=str(body.get("reason", "api_official_edition_publish")),
+                    scan_reuse=bool(body.get("scan_reuse", True)),
+                )
+                self._send_json(HTTPStatus.OK, publish_result)
+            elif path.startswith(f"{TRIAL_RECEIPTS_PATH}/"):
+                suffix = path[len(TRIAL_RECEIPTS_PATH) + 1 :].strip("/")
+                parts = suffix.split("/")
+                if len(parts) == 1 and parts[0]:
+                    # POST to a bare receipt id is not supported; fetch uses GET.
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
+                elif len(parts) == 2 and parts[0] and parts[1] == "recompute":
+                    result = self.pipeline.recompute_trial_receipt(
+                        parts[0], basis=str(body.get("basis", "ORIGINAL_BASIS"))
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                elif len(parts) == 2 and parts[0] and parts[1] == "review":
+                    receipt = self.pipeline.review_trial_receipt(
+                        parts[0],
+                        decision=str(body.get("decision", "")),
+                        reviewer_id=body.get("reviewer_id"),
+                        note=str(body.get("note", "")),
+                    )
+                    self._send_json(HTTPStatus.OK, receipt)
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": path})
+        except TrialReceiptRecalcRequired as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": "RECEIPT_AFFECTED_RECALC_REQUIRED", "detail": str(exc),
+                "receipt_id": exc.receipt_id, "reuse_status": exc.reuse_status},
+            )
         except (StaleEditionError, StaleLatticeCacheError) as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": "CONFLICT", "detail": str(exc)})
         except (AliasCycleError, PolicyWindowOverlapError, ValueError) as exc:
@@ -207,6 +298,22 @@ class CeramicHttpHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "RESOURCE_NOT_FOUND", "detail": str(exc)})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "INTERNAL_ERROR", "detail": str(exc)})
+
+
+def _extract_temporary_rules(body: dict[str, Any]) -> dict[str, Any]:
+    """Accept ``temporary_rules`` object or top-level ``temp_*``/``alias_rules`` fields."""
+    temp = body.get("temporary_rules")
+    if isinstance(temp, dict):
+        return {
+            "alias_rules": temp.get("alias_rules", []),
+            "wetzone_policies": temp.get("wetzone_policies", []),
+        }
+    return {
+        "alias_rules": body.get("temp_alias_rules", body.get("alias_rules", [])),
+        "wetzone_policies": body.get(
+            "temp_wetzone_policies", body.get("wetzone_policies", [])
+        ),
+    }
 
 
 def create_http_server(

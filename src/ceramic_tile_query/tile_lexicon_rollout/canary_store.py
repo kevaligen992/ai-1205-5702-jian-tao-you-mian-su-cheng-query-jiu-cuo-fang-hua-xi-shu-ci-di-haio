@@ -227,6 +227,85 @@ class CanaryEditionStore:
 
         return self.get_edition(edition_id)
 
+    def publish_edition(
+        self,
+        edition_payload: dict[str, Any],
+        *,
+        expected_pointer_version: int | None = None,
+        promote_baseline: bool = True,
+    ) -> LexiconEditionRecord:
+        """Register a new versioned lexicon edition (正式词典换版) and optionally switch baseline.
+
+        The old edition row is never mutated or deleted, so trial receipts frozen against the
+        previous basis remain recomputable from their snapshot.
+        """
+        payload = dict(edition_payload)
+        edition_id = str(payload.get("edition_id") or "").strip()
+        if not edition_id:
+            raise ValueError("publish_edition requires edition_payload['edition_id']")
+        version = int(payload.get("version", 1))
+        payload["version"] = version
+        payload["status"] = payload.get("status") or ("ACTIVE_BASELINE" if promote_baseline else "PUBLISHED")
+        payload["canary_pct"] = int(payload.get("canary_pct", 0))
+        cfg_hash = compute_config_hash(payload)
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        conn = self.store.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                "SELECT 1 FROM lexicon_editions WHERE edition_id = ?;", (edition_id,)
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"EDITION_ID_EXISTS: {edition_id}")
+            conn.execute(
+                """
+                INSERT INTO lexicon_editions (
+                    edition_id, version, status, canary_pct, config_hash, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    edition_id,
+                    version,
+                    payload["status"],
+                    payload["canary_pct"],
+                    cfg_hash,
+                    json.dumps(payload, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+            if promote_baseline:
+                ptr = conn.execute(
+                    "SELECT * FROM rollout_pointer WHERE slot_id = 'PRIMARY';"
+                ).fetchone()
+                if ptr is not None:
+                    if expected_pointer_version is not None and (
+                        int(ptr["pointer_version"]) != int(expected_pointer_version)
+                    ):
+                        raise StaleEditionError(
+                            "PRIMARY_POINTER",
+                            int(expected_pointer_version),
+                            int(ptr["pointer_version"]),
+                        )
+                    ptr_ver = int(ptr["pointer_version"]) + 1
+                    conn.execute(
+                        """
+                        UPDATE rollout_pointer
+                        SET baseline_edition = ?, active_config_hash = ?,
+                            pointer_version = ?, updated_at = ?
+                        WHERE slot_id = 'PRIMARY';
+                        """,
+                        (edition_id, cfg_hash, ptr_ver, now_iso),
+                    )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+        return self.get_edition(edition_id)
+
     def rollback_to_baseline(self, target_baseline_id: str, expected_pointer_version: int | None = None) -> LexiconEditionRecord:
         """Set canary traffic to 0% and pin active baseline edition."""
         now_iso = datetime.now(timezone.utc).isoformat()

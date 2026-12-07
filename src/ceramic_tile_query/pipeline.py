@@ -19,6 +19,7 @@ from ceramic_tile_query.porosity_fit_ranker import PorosityFitRankerService, Por
 from ceramic_tile_query.slip_rating_norm import SlipNormalizationInput, SlipRatingNormService
 from ceramic_tile_query.tile_alias_lattice import AliasRule, TileAliasLatticeService
 from ceramic_tile_query.tile_lexicon_rollout import TileLexiconRolloutService
+from ceramic_tile_query.trial_receipt import TrialReceiptService
 from ceramic_tile_query.wetzone_ban_guard import WetZoneBanGuardService, WetZoneCandidateSpec, WetZonePolicy
 
 
@@ -57,10 +58,92 @@ class CeramicQueryPipeline:
             ranker_service=self.ranker_service,
             audit_service=self.audit_service,
         )
+        self.trial_receipt_service = TrialReceiptService(
+            store=self.store,
+            parser_service=self.parser_service,
+            slip_service=self.slip_service,
+            rollout_service=self.rollout_service,
+            audit_service=self.audit_service,
+            beam_width=int(beam_cfg.get("beam_width", 5)),
+            length_alpha=float(beam_cfg.get("length_alpha", 0.65)),
+            max_ngram_repeat=int(beam_cfg.get("max_ngram_repeat", 1)),
+        )
 
         self.seed_data = self._load_seed_json("lexicon_editions_seed.json")
         self.catalog_data: list[dict[str, Any]] = self._load_seed_json("ceramic_sku_catalog.json")
         self.rollout_service.seed_from_dict(self.seed_data)
+
+    # ------------------------------------------------------------------ trial receipts
+    def create_trial_receipt(self, **kwargs: Any) -> dict[str, Any]:
+        """Issue a 规则试算回执 comparing official dictionary vs temporary rules."""
+        return self.trial_receipt_service.issue_receipt(**kwargs).to_dict()
+
+    def get_trial_receipt(self, receipt_id: str) -> dict[str, Any]:
+        return self.trial_receipt_service.get_receipt(receipt_id).to_dict()
+
+    def list_trial_receipts(
+        self,
+        foreman_id: str | None = None,
+        limit: int = 200,
+        reuse_status: str | None = None,
+    ) -> dict[str, Any]:
+        receipts = self.trial_receipt_service.list_receipts(
+            foreman_id=foreman_id, limit=limit, reuse_status=reuse_status
+        )
+        return {
+            "receipts": [r.to_dict() for r in receipts],
+            "count": len(receipts),
+            "ledger_total": self.trial_receipt_service.ledger_count(foreman_id),
+        }
+
+    def recompute_trial_receipt(self, receipt_id: str, basis: str = "ORIGINAL_BASIS") -> dict[str, Any]:
+        """Recompute a stored receipt on its frozen original basis or the current official edition."""
+        return self.trial_receipt_service.recompute_receipt(receipt_id, basis=basis)
+
+    def assess_trial_receipt(self, receipt_id: str) -> dict[str, Any]:
+        return self.trial_receipt_service.assess_receipt(receipt_id)
+
+    def scan_trial_reuse(
+        self,
+        foreman_id: str | None = None,
+        receipt_ids: list[str] | None = None,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """System judgment: which stored receipts remain reusable after an official 换版."""
+        return self.trial_receipt_service.scan_reuse(
+            foreman_id=foreman_id, receipt_ids=receipt_ids, limit=limit
+        ).to_dict()
+
+    def review_trial_receipt(
+        self,
+        receipt_id: str,
+        decision: str,
+        reviewer_id: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        return self.trial_receipt_service.review_receipt(
+            receipt_id, decision=decision, reviewer_id=reviewer_id, note=note
+        ).to_dict()
+
+    def publish_official_edition(
+        self,
+        edition_payload: dict[str, Any],
+        *,
+        expected_pointer_version: int | None = None,
+        reason: str = "official_lexicon_reissue",
+        scan_reuse: bool = True,
+    ) -> dict[str, Any]:
+        """Publish a new official dictionary edition (换版) and judge existing receipt reuse."""
+        propagation = self.rollout_service.publish_official_edition(
+            edition_payload,
+            expected_pointer_version=expected_pointer_version,
+            reason=reason,
+        )
+        reuse_scan = self.scan_trial_reuse() if scan_reuse else None
+        return {
+            "rollout_receipt": propagation.to_dict(),
+            "reuse_scan": reuse_scan,
+        }
 
     def _load_seed_json(self, filename: str) -> Any:
         path = self.paths.project_root / "sample_data" / filename

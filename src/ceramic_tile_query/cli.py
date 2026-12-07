@@ -39,6 +39,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("audit-verify", help="Verify hash-chain integrity and count conservation of audit vault.")
 
+    t_cmd = sub.add_parser("trial", help="Issue a rule trial receipt comparing official dictionary vs temporary rules.")
+    t_cmd.add_argument("--text", required=True, help="Raw foreman query text.")
+    t_cmd.add_argument("--trial-id", default=None, help="Idempotency key for this foreman trial (retry returns the original receipt).")
+    t_cmd.add_argument("--foreman-id", default="FM-CLI-01", help="Foreman identifier.")
+    t_cmd.add_argument("--zone", default=None, help="Optional installation zone hint.")
+    t_cmd.add_argument("--date", default="2026-12-05", help="Evaluation date YYYY-MM-DD.")
+    t_cmd.add_argument("--composition", default="OVERLAY", choices=["OVERLAY", "STANDALONE"], help="How temporary rules compose with the official dictionary.")
+    t_cmd.add_argument("--temp-rules", default=None, help="Path to JSON file with {alias_rules, wetzone_policies} temporary rules.")
+    t_cmd.add_argument("--official-edition", default=None, help="Pin an official edition id (default: rollout baseline).")
+
+    p_cmd = sub.add_parser("publish-edition", help="Publish a new official dictionary edition (换版) from a JSON file and scan receipt reuse.")
+    p_cmd.add_argument("--edition-file", required=True, help="Path to a lexicon edition JSON payload.")
+    p_cmd.add_argument("--expected-pointer-version", type=int, default=None, help="Optimistic lock on rollout pointer version.")
+    p_cmd.add_argument("--reason", default="cli_official_edition_publish", help="Change reason recorded in the audit vault.")
+
     s_cmd = sub.add_parser("serve", help="Start pure-stdlib ThreadingHTTPServer JSON API.")
     s_cmd.add_argument("--host", default="0.0.0.0", help="Bind host address.")
     s_cmd.add_argument("--port", type=int, default=8000, help="Listen port.")
@@ -85,6 +100,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             output = pipeline.rollout_service.get_rollout_status()
     elif args.command == "audit-verify":
         output = pipeline.audit_service.verify_chain().to_dict()
+    elif args.command == "trial":
+        from ceramic_tile_query.core import read_json_file
+
+        temporary_rules = read_json_file(args.temp_rules) if args.temp_rules else None
+        output = pipeline.create_trial_receipt(
+            raw_query=args.text,
+            foreman_id=args.foreman_id,
+            trial_id=args.trial_id,
+            zone_hint=args.zone,
+            eval_date=args.date,
+            composition=args.composition,
+            temporary_rules=temporary_rules,
+            official_edition_id=args.official_edition,
+        )
+    elif args.command == "publish-edition":
+        from ceramic_tile_query.core import read_json_file
+
+        edition_payload = read_json_file(args.edition_file)
+        output = pipeline.publish_official_edition(
+            edition_payload,
+            expected_pointer_version=args.expected_pointer_version,
+            reason=args.reason,
+        )
     else:
         parser.error(f"Unsupported command: {args.command}")
         return 2

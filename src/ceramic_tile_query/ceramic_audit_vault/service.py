@@ -51,6 +51,30 @@ class CeramicAuditVaultService:
             payload=payload,
         )
 
+    def record_trial_receipt_event(
+        self,
+        event_type: str,
+        *,
+        edition_id: str,
+        config_hash: str,
+        receipt_id: str,
+        verdict: str,
+        payload: dict[str, Any],
+    ) -> VaultAuditEntry:
+        """Record a rule-trial receipt lifecycle event (issue / recompute / foreman review).
+
+        Retried receipt issuance never reaches this method because the idempotency layer
+        replays the stored receipt before any audit append.
+        """
+        return self._journal.append_record(
+            event_type=event_type,
+            edition_id=edition_id,
+            config_hash=config_hash,
+            query_id=receipt_id,
+            verdict=verdict,
+            payload=payload,
+        )
+
     def list_entries(self, limit: int = 200, event_type: str | None = None) -> list[VaultAuditEntry]:
         """List recorded audit entries in sequence order."""
         return self._journal.list_records(limit=limit, event_type=event_type)
